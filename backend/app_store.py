@@ -9,7 +9,7 @@ import sqlite3
 import time
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
-from recognition import FIRST_DATE, RecognitionError
+from recognition import date_error, upload_day, RecognitionError
 
 LEGAL_VERSION = "2026-11-13-gps-29oct"
 
@@ -104,7 +104,8 @@ class Store:
             row = db.execute("SELECT * FROM workouts WHERE image_hash=?", (digest,)).fetchone()
         return dict(row) if row else None
 
-    def record(self, user_id, digest, image_file, evidence):
+    def record(self, user_id, digest, image_file, evidence, received=None):
+        received = time.time() if received is None else received
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute("SELECT * FROM workouts WHERE image_hash=?", (digest,)).fetchone()
@@ -126,7 +127,7 @@ class Store:
                 if any(r[0] and Decimal(r[0]) == Decimal(str(distance)) for r in previous):
                     status, reason = "pending", "Похожая тренировка за эту дату уже есть. Проверяем возможный повтор."
             wid = secrets.token_hex(12)
-            db.execute("INSERT INTO workouts VALUES (?,?,?,?,?,?,?,?,?,?,?,0)", (wid, user_id, digest, image_file, date, str(distance) if distance is not None else None, int(evidence["gps_route"] == "present"), status, reason, json.dumps(evidence, ensure_ascii=False), time.time()))
+            db.execute("INSERT INTO workouts VALUES (?,?,?,?,?,?,?,?,?,?,?,0)", (wid, user_id, digest, image_file, date, str(distance) if distance is not None else None, int(evidence["gps_route"] == "present"), status, reason, json.dumps(evidence, ensure_ascii=False), received))
             db.execute("INSERT INTO audit(actor,workout_id,action,details,created) VALUES (?,?,?,?,?)", (user_id, wid, "auto_" + status, json.dumps({"date": date, "distance": distance}), time.time()))
         return wid, False
 
@@ -134,7 +135,7 @@ class Store:
         with self.db() as db:
             sql = "SELECT w.*,u.name,u.email FROM workouts w JOIN users u ON u.id=w.user_id WHERE w.deleted=0"
             found = db.execute(sql + ("" if admin else " AND w.user_id=?") + " ORDER BY w.created DESC", () if admin else (user_id,)).fetchall()
-        return [{"id": r["id"], "date": r["workout_date"], "distance": float(r["distance"]) if r["distance"] else None,
+        return [{"id": r["id"], "uploadDate": upload_day(r["created"]).isoformat(), "date": r["workout_date"], "distance": float(r["distance"]) if r["distance"] else None,
                  "status": r["status"], "reason": r["reason"], "decision": r["reason"], "person": r["name"],
                  "email": r["email"] if admin else "", "gpsConfirmed": bool(r["gps"]), "gps": "Маршрут подтверждён" if r["gps"] else "Требует просмотра",
                  "activity": "Бег с GPS", "hash": r["image_hash"], "image": f"/api/workouts/{r['id']}/image"} for r in found]
@@ -167,14 +168,17 @@ class Store:
             parsed = dt.date.fromisoformat(date)
         except Exception:
             parsed, date = None, None
-        if status == "approved" and (distance is None or parsed is None or parsed < FIRST_DATE or parsed > dt.datetime.now(dt.timezone(dt.timedelta(hours=5))).date() or data.get("gpsConfirmed") is not True):
+        if status == "approved" and (distance is None or parsed is None or data.get("gpsConfirmed") is not True):
             raise RecognitionError("workout_rules_failed", 400)
         reason = str(data.get("reason", "")).strip()[:1000]
         if status == "rejected" and len(reason) < 5:
             raise RecognitionError("rejection_reason_required", 400)
         with self.db() as db:
-            if not db.execute("SELECT id FROM workouts WHERE id=? AND deleted=0", (wid,)).fetchone():
+            row = db.execute("SELECT created FROM workouts WHERE id=? AND deleted=0", (wid,)).fetchone()
+            if not row:
                 raise RecognitionError("not_found", 404)
+            if status == "approved" and date_error(parsed, upload_day(row["created"])):
+                raise RecognitionError("workout_rules_failed", 400)
             db.execute("UPDATE workouts SET status=?,workout_date=?,distance=?,gps=?,reason=? WHERE id=?", (status, date, str(distance) if distance is not None else None, int(bool(data.get("gpsConfirmed"))), reason or "Подтверждено модератором.", wid))
             db.execute("INSERT INTO audit(actor,workout_id,action,details,created) VALUES (?,?,?,?,?)", (actor, wid, status, json.dumps(data), time.time()))
 

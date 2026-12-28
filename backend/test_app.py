@@ -1,4 +1,5 @@
 import base64
+import datetime as dt
 import http.client
 import json
 import tempfile
@@ -24,7 +25,17 @@ class StoreTests(unittest.TestCase):
         self.uid = self.store.user(self.token)['id']
 
     def evidence(self, **updates):
-        return validate_result({**VALID, **updates})
+        return validate_result({**VALID, **updates}, dt.date(2026, 12, 31))
+
+    def test_moderation_uses_original_upload_day(self):
+        received = dt.datetime(2026, 12, 31, 19, tzinfo=dt.timezone.utc).timestamp()
+        wid, _ = self.store.record(self.uid, "newyear", "run.png", self.evidence(workout_date=None), received)
+        self.assertEqual(self.store.rows(self.uid)[0]["uploadDate"], "2027-01-01")
+        decision = {"status": "approved", "distance": 5, "gpsConfirmed": True}
+        with self.assertRaises(RecognitionError):
+            self.store.decision(wid, self.uid, {**decision, "date": "2026-12-31"})
+        self.store.decision(wid, self.uid, {**decision, "date": "2027-01-01"})
+        self.assertEqual(self.store.rows(self.uid)[0]["status"], "approved")
 
     def test_one_time_code_session_hash_and_persistence(self):
         with self.assertRaises(RecognitionError):
@@ -98,7 +109,7 @@ class StoreTests(unittest.TestCase):
             self.store.record(self.uid + 1, 'hash1', '1.png', self.evidence())
 
     def test_admin_rules_and_rejection_missing_fields(self):
-        wid, _ = self.store.record(self.uid, 'hash', '1.png', self.evidence(workout_date=None, distance_km=None))
+        wid, _ = self.store.record(self.uid, 'hash', '1.png', self.evidence(workout_date=None, distance_km=None), dt.datetime(2026, 12, 31, tzinfo=dt.timezone.utc).timestamp())
         self.store.decision(wid, self.uid, {'status': 'rejected', 'reason': 'Дата не читается'})
         self.assertEqual(self.store.rows(self.uid)[0]['status'], 'rejected')
         for changes in ({'date':'2026-10-28'}, {'gpsConfirmed':False}, {'distance':-1}):
@@ -127,7 +138,7 @@ class HttpTests(unittest.TestCase):
         self.smtp = patch('app_server.smtplib.SMTP_SSL').start()
         self.addCleanup(patch.stopall)
         self.smtp.return_value.__enter__.return_value.send_message.return_value = {}
-        self.recognize = patch('app_server.recognize', return_value=validate_result(VALID)).start()
+        self.recognize = patch('app_server.recognize', return_value=validate_result(VALID, dt.date(2026, 12, 31))).start()
 
     def request(self, path, data=None, origin='http://127.0.0.1:4174'):
         conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port)

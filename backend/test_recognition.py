@@ -12,6 +12,20 @@ class RecognitionTests(unittest.TestCase):
     def validate(self, **updates):
         return validate_result({**VALID, **updates}, dt.date(2026, 11, 13))
 
+    def test_new_year_and_same_day(self):
+        def check(value, day):
+            return validate_result({**VALID, "workout_date": value}, day)
+        jan = dt.date(2027, 1, 1)
+        for value in ("01-01", "2026-01-01", "Сегодня", "today"):
+            result = check(value, jan)
+            self.assertEqual(result["workout_date"], "2027-01-01")
+            self.assertEqual(result["decision"], "eligible_preview")
+        for value in ("12-31", "01-02", "10-29"):
+            self.assertEqual(check(value, jan)["decision"], "rejected")
+        self.assertEqual(check("01-01", dt.date(2027, 1, 2))["decision"], "rejected")
+        self.assertEqual(check("10-29", dt.date(2026, 12, 31))["decision"], "eligible_preview")
+        self.assertEqual(check(None, jan)["decision"], "manual_review")
+
     def test_rules_without_pace_or_pulse(self):
         self.assertEqual(self.validate()["decision"], "eligible_preview")
         self.assertEqual(self.validate(workout_date="2026-10-28")["decision"], "rejected")

@@ -14,7 +14,7 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from app_store import Store, LEGAL_VERSION
-from recognition import recognize, validate_result, decode_image, load_config, RecognitionError
+from recognition import upload_day, recognize, validate_result, decode_image, load_config, RecognitionError
 
 ORIGINS = {f"http://{host}:{port}" for host in ("127.0.0.1", "localhost") for port in (4174, 4175)}
 gate = threading.BoundedSemaphore(1)
@@ -151,6 +151,7 @@ def make_handler(ai_env, smtp_env, app_env, data_dir, upload_dir):
                 self.reply({"error": "internal_error"}, 500)
 
         def do_POST(self):
+            received = time.time()
             try:
                 if self.headers.get("Origin") not in origins:
                     raise RecognitionError("origin_not_allowed", 403)
@@ -204,6 +205,7 @@ def make_handler(ai_env, smtp_env, app_env, data_dir, upload_dir):
                     raise RecognitionError("not_found", 404)
                 if data.get("allow_openai_processing") is not True:
                     raise RecognitionError("processing_confirmation_required", 400)
+                submitted = upload_day(received)
                 image, mime = decode_image(data.get("image"))
                 digest = hashlib.sha256(image).hexdigest()
                 old = store.by_hash(digest)
@@ -219,14 +221,14 @@ def make_handler(ai_env, smtp_env, app_env, data_dir, upload_dir):
                         cache.execute("CREATE TABLE IF NOT EXISTS attempts(time REAL NOT NULL)")
                         cached = cache.execute("SELECT result FROM results WHERE hash=?", (digest,)).fetchone()
                         if cached:
-                            evidence = validate_result({k: json.loads(cached[0])[k] for k in ("workout_date", "distance_km", "gps_route", "activity", "readable", "notes")})
+                            evidence = validate_result({k: json.loads(cached[0])[k] for k in ("workout_date", "distance_km", "gps_route", "activity", "readable", "notes")}, submitted)
                         else:
                             now = time.time()
                             cache.execute("DELETE FROM attempts WHERE time<?", (now - 3600,))
                             if cache.execute("SELECT COUNT(*) FROM attempts").fetchone()[0] >= 10:
                                 raise RecognitionError("recognition_hourly_limit", 429)
                             cache.execute("INSERT INTO attempts VALUES (?)", (now,)); cache.commit()
-                            evidence = recognize(data["image"], load_config(ai_env))
+                            evidence = recognize(data["image"], load_config(ai_env), submitted)
                             cache.execute("INSERT OR REPLACE INTO results VALUES (?,?)", (digest, json.dumps(evidence, ensure_ascii=False)))
                         cache.commit()
                     filename = digest + {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp"}[mime]
@@ -234,7 +236,7 @@ def make_handler(ai_env, smtp_env, app_env, data_dir, upload_dir):
                     if not file.exists():
                         with file.open("xb") as target:
                             target.write(image)
-                    wid, duplicate = store.record(user["id"], digest, filename, evidence)
+                    wid, duplicate = store.record(user["id"], digest, filename, evidence, received)
                     self.reply({"duplicate": duplicate, "workout_id": wid, "recognition": evidence, **self.state(user)})
                 finally:
                     gate.release()
